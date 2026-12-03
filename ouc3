@@ -1,0 +1,129 @@
+#!/bin/sh
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+AUTH=/root/autologin_multi_user.sh
+UPSTREAM=/root/autologin_multi_user.sh.upstream
+CHANGED=0
+
+die() {
+    echo "ouc3: ERROR: $*" >&2
+    exit 1
+}
+
+rollback_on_failure() {
+    rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ] && [ "$CHANGED" -eq 1 ]; then
+        echo "ouc3: switch failed; restoring verified two-WAN mode" >&2
+        if /usr/bin/ouc2; then
+            echo "ouc3: rollback to two-WAN mode succeeded" >&2
+        else
+            echo "ouc3: CRITICAL: automatic rollback failed" >&2
+        fi
+    fi
+    exit "$rc"
+}
+
+# Credential paths below are fixed and contain no whitespace.
+# shellcheck disable=SC2012
+check_prerequisites() {
+    [ -x /usr/bin/ouc2 ] || die "ouc2 is unavailable for safe rollback"
+    [ -s "$AUTH" ] || die "authentication script is missing or empty"
+    [ -s "$UPSTREAM" ] || die "upstream authentication-script backup is missing or empty"
+    [ -s /root/ouc_user ] || die "credential username file is missing or empty"
+    [ -s /root/ouc_pass ] || die "credential password file is missing or empty"
+    [ "$(ls -ld /root/ouc_user | awk '{print $1}')" = "-rw-------" ] || die "credential username file must be a regular file with mode 600"
+    [ "$(ls -ld /root/ouc_pass | awk '{print $1}')" = "-rw-------" ] || die "credential password file must be a regular file with mode 600"
+}
+
+# Keep credential reads literal for the external authentication script.
+# shellcheck disable=SC2016
+set_authentication_arrays() {
+    sed -i \
+        -e 's#^INTERFACES=.*$#INTERFACES=("wan" "vwan2" "vwan3")#' \
+        -e 's#^USERS=.*$#USERS=("$(cat /root/ouc_user)" "$(cat /root/ouc_user)" "$(cat /root/ouc_user)")#' \
+        -e 's#^PASSWORDS=.*$#PASSWORDS=("$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)")#' \
+        "$AUTH"
+
+    /bin/bash -n "$AUTH" || die "authentication script failed syntax validation"
+    [ "$(grep -c '^INTERFACES=' "$AUTH")" -eq 1 ] || die "INTERFACES definition is not unique"
+    [ "$(grep -c '^USERS=' "$AUTH")" -eq 1 ] || die "USERS definition is not unique"
+    [ "$(grep -c '^PASSWORDS=' "$AUTH")" -eq 1 ] || die "PASSWORDS definition is not unique"
+    grep -Fqx 'INTERFACES=("wan" "vwan2" "vwan3")' "$AUTH" || die "INTERFACES verification failed"
+    grep -Fqx 'USERS=("$(cat /root/ouc_user)" "$(cat /root/ouc_user)" "$(cat /root/ouc_user)")' "$AUTH" || die "USERS verification failed"
+    grep -Fqx 'PASSWORDS=("$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)")' "$AUTH" || die "PASSWORDS verification failed"
+}
+
+trap rollback_on_failure EXIT
+check_prerequisites
+echo "ouc3: switching to three-WAN mode"
+
+uci set network.wan3.auto='1'
+uci commit network
+CHANGED=1
+ifup wan3
+
+WAN3_UP=false
+WAN3_IP=
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    WAN3_STATUS="$(ifstatus wan3)" || WAN3_STATUS=
+    WAN3_UP="$(printf '%s\n' "$WAN3_STATUS" | jsonfilter -e '@.up')" || WAN3_UP=false
+    WAN3_IP="$(printf '%s\n' "$WAN3_STATUS" | jsonfilter -e '@["ipv4-address"][0].address')" || WAN3_IP=
+    if [ "$WAN3_UP" = "true" ] && [ -n "$WAN3_IP" ]; then
+        break
+    fi
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
+[ "$WAN3_UP" = "true" ] && [ -n "$WAN3_IP" ] || die "wan3 did not obtain IPv4 within 60 seconds"
+echo "ouc3: wan3 obtained IPv4 successfully"
+
+uci set mwan3.wan.enabled='1'
+uci set mwan3.wan2.enabled='1'
+uci set mwan3.wan3.enabled='1'
+uci -q delete mwan3.balanced.use_member || true
+uci add_list mwan3.balanced.use_member='wan_m1_w1'
+uci add_list mwan3.balanced.use_member='wan2_m1_w1'
+uci add_list mwan3.balanced.use_member='wan3_m1_w1'
+uci commit mwan3
+
+uci -q export network >/dev/null || die "network configuration failed validation"
+uci -q export mwan3 >/dev/null || die "mwan3 configuration failed validation"
+set_authentication_arrays
+
+/etc/init.d/mwan3 restart || die "mwan3 restart failed"
+/bin/bash "$AUTH" || die "authentication script failed"
+
+attempt=0
+STATUS=
+while [ "$attempt" -lt 15 ]; do
+    STATUS="$(mwan3 status 2>&1)" || STATUS=
+    if printf '%s\n' "$STATUS" | grep -Fq 'interface wan3 is online'; then
+        break
+    fi
+    sleep 3
+    attempt=$((attempt + 1))
+done
+
+[ "$(uci -q get network.wan3.auto)" = "1" ] || die "wan3 autostart is not enabled"
+[ "$(ifstatus wan3 | jsonfilter -e '@.up')" = "true" ] || die "wan3 is not up"
+[ -n "$(ifstatus wan3 | jsonfilter -e '@["ipv4-address"][0].address')" ] || die "wan3 has no IPv4 address"
+[ "$(uci -q get mwan3.wan.enabled)" = "1" ] || die "wan is not enabled in mwan3"
+[ "$(uci -q get mwan3.wan2.enabled)" = "1" ] || die "wan2 is not enabled in mwan3"
+[ "$(uci -q get mwan3.wan3.enabled)" = "1" ] || die "wan3 is not enabled in mwan3"
+[ "$(uci -q get mwan3.balanced.use_member)" = "wan_m1_w1 wan2_m1_w1 wan3_m1_w1" ] || die "balanced policy is not the expected three-member policy"
+
+printf '%s\n' "$STATUS"
+printf '%s\n' "$STATUS" | grep -Fq ' wan (33%)' || die "wan is not at approximately 33%"
+printf '%s\n' "$STATUS" | grep -Fq ' wan2 (33%)' || die "wan2 is not at approximately 33%"
+printf '%s\n' "$STATUS" | grep -Fq ' wan3 (33%)' || die "wan3 is not at approximately 33%"
+
+mwan3 use wan ping -c 2 223.5.5.5 || die "wan public-network test failed"
+mwan3 use wan2 ping -c 2 223.5.5.5 || die "wan2 public-network test failed"
+mwan3 use wan3 ping -c 2 223.5.5.5 || die "wan3 public-network test failed"
+
+trap - EXIT
+echo "ouc3: three-WAN mode verified successfully"

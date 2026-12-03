@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+AUTH=/root/autologin_multi_user.sh
+UPSTREAM=/root/autologin_multi_user.sh.upstream
+
+die() {
+    echo "ouc2: ERROR: $*" >&2
+    exit 1
+}
+
+# Credential paths below are fixed and contain no whitespace.
+# shellcheck disable=SC2012
+check_prerequisites() {
+    [ -s "$AUTH" ] || die "authentication script is missing or empty"
+    [ -s "$UPSTREAM" ] || die "upstream authentication-script backup is missing or empty"
+    [ -s /root/ouc_user ] || die "credential username file is missing or empty"
+    [ -s /root/ouc_pass ] || die "credential password file is missing or empty"
+    [ "$(ls -ld /root/ouc_user | awk '{print $1}')" = "-rw-------" ] || die "credential username file must be a regular file with mode 600"
+    [ "$(ls -ld /root/ouc_pass | awk '{print $1}')" = "-rw-------" ] || die "credential password file must be a regular file with mode 600"
+}
+
+# Keep credential reads literal for the external authentication script.
+# shellcheck disable=SC2016
+set_authentication_arrays() {
+    sed -i \
+        -e 's#^INTERFACES=.*$#INTERFACES=("wan" "vwan2")#' \
+        -e 's#^USERS=.*$#USERS=("$(cat /root/ouc_user)" "$(cat /root/ouc_user)")#' \
+        -e 's#^PASSWORDS=.*$#PASSWORDS=("$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)")#' \
+        "$AUTH"
+
+    /bin/bash -n "$AUTH" || die "authentication script failed syntax validation"
+    [ "$(grep -c '^INTERFACES=' "$AUTH")" -eq 1 ] || die "INTERFACES definition is not unique"
+    [ "$(grep -c '^USERS=' "$AUTH")" -eq 1 ] || die "USERS definition is not unique"
+    [ "$(grep -c '^PASSWORDS=' "$AUTH")" -eq 1 ] || die "PASSWORDS definition is not unique"
+    grep -Fqx 'INTERFACES=("wan" "vwan2")' "$AUTH" || die "INTERFACES verification failed"
+    grep -Fqx 'USERS=("$(cat /root/ouc_user)" "$(cat /root/ouc_user)")' "$AUTH" || die "USERS verification failed"
+    grep -Fqx 'PASSWORDS=("$(cat /root/ouc_pass)" "$(cat /root/ouc_pass)")' "$AUTH" || die "PASSWORDS verification failed"
+}
+
+check_prerequisites
+echo "ouc2: switching to two-WAN mode"
+
+uci set network.wan3.auto='0'
+uci commit network
+ifdown wan3 >/dev/null 2>&1 || true
+
+uci set mwan3.wan.enabled='1'
+uci set mwan3.wan2.enabled='1'
+uci set mwan3.wan3.enabled='0'
+uci -q delete mwan3.balanced.use_member || true
+uci add_list mwan3.balanced.use_member='wan_m1_w1'
+uci add_list mwan3.balanced.use_member='wan2_m1_w1'
+uci commit mwan3
+
+uci -q export network >/dev/null || die "network configuration failed validation"
+uci -q export mwan3 >/dev/null || die "mwan3 configuration failed validation"
+set_authentication_arrays
+
+/etc/init.d/mwan3 restart || die "mwan3 restart failed"
+sleep 3
+/bin/bash "$AUTH" || die "authentication script failed"
+sleep 3
+
+[ "$(uci -q get network.wan3.auto)" = "0" ] || die "wan3 autostart is not disabled"
+[ "$(ifstatus wan3 | jsonfilter -e '@.up')" = "false" ] || die "wan3 is still up"
+[ "$(ifstatus wan3 | jsonfilter -e '@.autostart')" = "false" ] || die "wan3 still reports autostart enabled"
+[ "$(uci -q get mwan3.wan.enabled)" = "1" ] || die "wan is not enabled in mwan3"
+[ "$(uci -q get mwan3.wan2.enabled)" = "1" ] || die "wan2 is not enabled in mwan3"
+[ "$(uci -q get mwan3.wan3.enabled)" = "0" ] || die "wan3 is not disabled in mwan3"
+[ "$(uci -q get mwan3.balanced.use_member)" = "wan_m1_w1 wan2_m1_w1" ] || die "balanced policy is not the expected two-member policy"
+
+STATUS="$(mwan3 status)" || die "could not read mwan3 status"
+printf '%s\n' "$STATUS"
+printf '%s\n' "$STATUS" | grep -Fq ' wan (50%)' || die "wan is not at 50%"
+printf '%s\n' "$STATUS" | grep -Fq ' wan2 (50%)' || die "wan2 is not at 50%"
+
+mwan3 use wan ping -c 2 223.5.5.5 || die "wan public-network test failed"
+mwan3 use wan2 ping -c 2 223.5.5.5 || die "wan2 public-network test failed"
+
+echo "ouc2: two-WAN mode verified successfully"

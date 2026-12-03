@@ -1,0 +1,11 @@
+.DS_Store
+*.tar.gz
+*.backup
+*.bak
+backups/
+secrets/
+ouc_user
+ouc_pass
+.env
+*.key
+*.pem
